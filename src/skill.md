@@ -7,6 +7,20 @@ description: Operate an existing wrap Arch microVM from the CLI. Use when you ne
 
 `wrap` enters a cached Arch microVM bound to a host workspace. Interactive `wrap` / `wrap omp` attaches a live session. For agents, target an **already running** wrap with `-c` and the file methods. Those exec into the VM and return immediately. They do not stop the VM.
 
+## Backends (`vm` and `jail`)
+
+`wrap` supports two backends (`--backend <vm|jail>`, `$WRAP_BACKEND`, or `sandbox.backend` in `WRAPFILE` / `~/.config/wrap/config.yml`):
+
+- `vm` (default): cached microsandbox KVM microVM with default-deny network egress and TLS secret injection.
+- `jail`: Linux `bwrap` mount+PID namespace ("invisible barrier"). Zero VM boot latency, elastic shared host RAM, host toolchains RO, workspace RW at its real host path, automatic linked git-worktree `.git` detection, and host `$HOME` masked behind tmpfs so `rm -rf ~`, sibling repos, private keys, and other agents' sessions cannot be touched.
+
+```bash
+wrap --backend jail -c "$DIR" doctor
+wrap --backend jail -c "$DIR" -- git status
+wrap --backend jail -c "$DIR" bash 'cargo test'
+wrap --backend jail -c "$DIR" -- pi
+```
+
 ## Target a wrap
 
 ```bash

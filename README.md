@@ -31,6 +31,23 @@ From a Rust checkout:
 cargo install --git https://github.com/tobi/wrap wrap
 ```
 
+## Linux `jail` backend (tolewis/wrap)
+
+In addition to microsandbox KVM microVMs (`--backend vm`, the upstream default), this fork adds a zero-latency Linux bubblewrap (`bwrap`) backend (`--backend jail` / `WRAP_BACKEND=jail` / `sandbox.backend: jail` in `WRAPFILE`):
+
+- **Invisible barrier**: the workspace is mounted read-write at its real host path (so git, Cargo, Node, Python, and stack traces work seamlessly). Host `$HOME` is masked behind a clean tmpfs; only host toolchains/dotfiles (RO), shared build caches (RW), SSH agent socket + `known_hosts` (RO, never private keys), fleet IPC sockets, and this workspace's own Pi/Claude session directory (RW) are exposed.
+- **Automatic git worktree support**: when `<workspace>/.git` is a linked worktree pointer, its common `.git` directory is automatically bound RW so `git status`, `commit`, and `push` work without exposing sibling worktrees or other repos.
+- **Elastic RAM by default**: no artificial cgroup RAM ceiling unless explicitly opted in via `jail.cgroup: true` / `jail.memory_high` / `jail.memory_max` or `--memory`.
+- **Fast methods without VM boot**: `ls`, `read`, `write`, `grep`, `find`, and `bash` execute directly inside the `bwrap` namespace.
+- **Diagnostics**: run `wrap --backend jail -c "$PWD" doctor` or pass `--dry-run` to inspect planned mounts and the exact `bwrap` command.
+
+```bash
+wrap --backend jail -c ~/projects/my-app doctor
+wrap --backend jail -c ~/projects/my-app -- git status
+wrap --backend jail -c ~/projects/my-app bash 'cargo test'
+wrap --backend jail -c ~/projects/my-app -- pi
+```
+
 ## Start a VM
 
 Run `wrap` from the project directory:

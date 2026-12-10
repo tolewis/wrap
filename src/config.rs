@@ -29,7 +29,15 @@ const LOCAL_TEMPLATE: &str = r#"# See https://github.com/tobi/wrap for schema an
 # `wrap init` and currently changes nothing; uncomment what you need.
 
 # sandbox:
+#   backend: jail   # or vm (microsandbox KVM microVM)
 #   image: ghcr.io/tobi/wrap:desktop
+
+# jail:
+#   ro_binds: []
+#   rw_binds: []
+#   unshare_net: false
+#   cgroup: false
+#   host_agents: true
 
 # env:
 #   PROJECT_ENV: example
@@ -189,6 +197,8 @@ pub fn init_workspace(workspace: &Path) -> Result<PathBuf> {
 pub struct Config {
     #[serde(default)]
     pub sandbox: SandboxConfig,
+    #[serde(default, skip_serializing_if = "JailConfig::is_default")]
+    pub jail: JailConfig,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
     #[serde(default)]
@@ -199,6 +209,80 @@ pub struct Config {
     pub agents: Vec<AgentSpec>,
     #[serde(default)]
     pub layers: Vec<LayerSpec>,
+}
+
+/// Execution backend for wrap sessions and methods.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum Backend {
+    /// Microsandbox KVM microVM (upstream default).
+    #[default]
+    Vm,
+    /// Linux bubblewrap mount+PID namespace jail (workspace-only RW, host
+    /// toolchains RO, elastic shared host RAM).
+    Jail,
+}
+
+impl Backend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Vm => "vm",
+            Self::Jail => "jail",
+        }
+    }
+}
+
+fn is_default_backend(backend: &Backend) -> bool {
+    *backend == Backend::default()
+}
+
+/// Settings for the Linux `jail` (`bwrap`) backend.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct JailConfig {
+    /// Extra host paths to bind-mount read-only inside the jail.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ro_binds: Vec<String>,
+    /// Extra host paths to bind-mount read-write inside the jail.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rw_binds: Vec<String>,
+    /// Unshare the network namespace (fully offline jail).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unshare_net: bool,
+    /// Run the jail inside a transient user systemd unit (`systemd-run --user`)
+    /// for isolated OOM scope or optional memory caps. Default: false (elastic RAM).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cgroup: bool,
+    /// Optional systemd `MemoryHigh` when `cgroup: true` (e.g. "16G", "8192M").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_high: Option<String>,
+    /// Optional systemd `MemoryMax` when `cgroup: true` (e.g. "24G", "12288M").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_max: Option<String>,
+    /// Expose host agent harnesses (`~/.pi/agent`, `~/.claude`, `~/.cursor`)
+    /// read-only with workspace-scoped session dirs writable. Default: true.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub host_agents: bool,
+}
+
+impl Default for JailConfig {
+    fn default() -> Self {
+        Self {
+            ro_binds: Vec::new(),
+            rw_binds: Vec::new(),
+            unshare_net: false,
+            cgroup: false,
+            memory_high: None,
+            memory_max: None,
+            host_agents: true,
+        }
+    }
+}
+
+impl JailConfig {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// Registry pull behaviour for the image stage of the base snapshot.
@@ -222,6 +306,9 @@ pub enum PullPolicy {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SandboxConfig {
+    /// Execution backend (`vm` for microsandbox KVM microVM, `jail` for Linux bwrap).
+    #[serde(default, skip_serializing_if = "is_default_backend")]
+    pub backend: Backend,
     /// OCI image the shared base snapshot is built from.
     #[serde(default = "default_image")]
     pub image: String,
@@ -242,6 +329,7 @@ pub struct SandboxConfig {
 impl Default for SandboxConfig {
     fn default() -> Self {
         Self {
+            backend: Backend::default(),
             image: default_image(),
             pull_policy: PullPolicy::default(),
             cpus: default_cpus(),
@@ -424,6 +512,10 @@ fn default_true() -> bool {
 
 fn is_false(value: &bool) -> bool {
     !*value
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
 }
 
 pub fn config_path() -> PathBuf {
@@ -668,11 +760,10 @@ fn merge_value(
             }
         }
         (serde_yaml::Value::Sequence(base_items), serde_yaml::Value::Sequence(overlay_items))
-            if matches!(field, Some("allow" | "deny")) =>
+            if matches!(field, Some("allow" | "deny" | "ro_binds" | "rw_binds")) =>
         {
-            // `network.allow` / `network.deny` merge additively: entries
-            // append, duplicates drop. Blocking a default-allowed host stays
-            // expressible because `deny` wins over `allow`.
+            // `network.allow` / `network.deny` and `jail.ro_binds` /
+            // `jail.rw_binds` merge additively: entries append, duplicates drop.
             for item in overlay_items {
                 if !base_items.contains(&item) {
                     base_items.push(item);
@@ -1682,6 +1773,23 @@ mod tests {
         validate(&cfg).unwrap();
         assert_eq!(cfg.network.ports.len(), 1);
         assert_eq!(cfg.network.ports[0].host, 5900);
+    }
+
+    #[test]
+    fn jail_config_parses_and_merges_binds_additively() {
+        let cfg = merge_configs(&[
+            "sandbox:\n  backend: jail\njail:\n  ro_binds: [/opt/a]\n  rw_binds: [/var/tmp/x]\n",
+            "jail:\n  ro_binds: [/opt/a, /opt/b]\n  unshare_net: true\n  cgroup: true\n  memory_high: 16G\n",
+        ])
+        .unwrap();
+        validate(&cfg).unwrap();
+        assert_eq!(cfg.sandbox.backend, Backend::Jail);
+        assert_eq!(cfg.jail.ro_binds, ["/opt/a", "/opt/b"]);
+        assert_eq!(cfg.jail.rw_binds, ["/var/tmp/x"]);
+        assert!(cfg.jail.unshare_net);
+        assert!(cfg.jail.cgroup);
+        assert_eq!(cfg.jail.memory_high.as_deref(), Some("16G"));
+        assert!(cfg.jail.host_agents);
     }
 
     fn test_dir(name: &str) -> PathBuf {

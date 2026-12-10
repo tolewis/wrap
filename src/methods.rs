@@ -152,53 +152,87 @@ fn parse_line(raw: &str) -> Option<usize> {
 }
 
 pub fn guest_path(raw: &str) -> String {
+    workspace_path(raw, WORKSPACE)
+}
+
+pub fn workspace_path(raw: &str, root: &str) -> String {
     if raw.is_empty() || raw == "." {
-        return WORKSPACE.into();
+        return root.to_string();
     }
     if raw.starts_with('/') {
         return raw.to_string();
     }
-    format!("{WORKSPACE}/{raw}")
+    format!("{root}/{raw}")
+}
+
+/// Remap a path previously normalized against [`WORKSPACE`] onto a concrete
+/// host workspace `root` (used by the Linux `jail` backend).
+pub fn remap_workspace_path(path: &str, root: &str) -> String {
+    if path == WORKSPACE {
+        return root.to_string();
+    }
+    if let Some(rest) = path.strip_prefix(&format!("{WORKSPACE}/")) {
+        return format!("{root}/{rest}");
+    }
+    path.to_string()
 }
 
 pub async fn run_method(sandbox: &Sandbox, method: Method) -> Result<u8> {
     match method {
-        Method::Ls { args } => exec_sh(sandbox, &ls_script(&args)).await,
-        Method::Grep { pattern, args } => exec_sh(sandbox, &grep_script(&pattern, &args)).await,
+        Method::Ls { args } => exec_sh(sandbox, &ls_script_for(WORKSPACE, &args)).await,
+        Method::Grep { pattern, args } => {
+            exec_sh(sandbox, &grep_script_for(WORKSPACE, &pattern, &args)).await
+        }
         Method::Read { selector } => exec_sh(sandbox, &read_script(&selector)).await,
         Method::Write { path, content } => write_guest(sandbox, &path, content).await,
         Method::Bash { script } => exec_sh(sandbox, &bash_script(&script)).await,
-        Method::Find { args } => exec_sh(sandbox, &find_script(&args)).await,
+        Method::Find { args } => exec_sh(sandbox, &find_script_for(WORKSPACE, &args)).await,
     }
 }
 
-fn ls_script(args: &[String]) -> String {
+/// Render a non-Write method into a `/bin/sh -c` script targeting `root`
+/// (used by the Linux `jail` backend where the workspace is mounted at its real
+/// host path instead of `/home/user/workspace`).
+pub fn method_script_for_root(method: &Method, root: &str) -> String {
+    match method {
+        Method::Ls { args } => ls_script_for(root, args),
+        Method::Grep { pattern, args } => grep_script_for(root, pattern, args),
+        Method::Read { selector } => {
+            let remapped = Selector {
+                path: remap_workspace_path(&selector.path, root),
+                lines: selector.lines.clone(),
+            };
+            read_script(&remapped)
+        }
+        Method::Bash { script } => script.clone(),
+        Method::Find { args } => find_script_for(root, args),
+        Method::Write { .. } => "false".to_string(),
+    }
+}
+
+fn ls_script_for(root: &str, args: &[String]) -> String {
     if args.is_empty() {
-        return format!("ls -la -- {}", shell_quote(WORKSPACE));
+        return format!("ls -la -- {}", shell_quote(root));
     }
     if args.iter().all(|a| a.starts_with('-')) {
-        return format!(
-            "ls {} -- {}",
-            shell_join_local(args),
-            shell_quote(WORKSPACE)
-        );
+        return format!("ls {} -- {}", shell_join_local(args), shell_quote(root));
     }
     let mut out = Vec::new();
     for arg in args {
         if arg.starts_with('-') {
             out.push(arg.clone());
         } else {
-            out.push(guest_path(arg));
+            out.push(workspace_path(arg, root));
         }
     }
     format!("ls -la -- {}", shell_join_local(&out))
 }
 
-fn grep_script(pattern: &str, args: &[String]) -> String {
+fn grep_script_for(root: &str, pattern: &str, args: &[String]) -> String {
     let path = if args.is_empty() {
-        WORKSPACE.to_string()
+        root.to_string()
     } else {
-        guest_path(&args[0])
+        workspace_path(&args[0], root)
     };
     let extra = if args.len() > 1 {
         format!(" {}", shell_join_local(&args[1..]))
@@ -226,14 +260,14 @@ fn read_script(selector: &Selector) -> String {
     }
 }
 
-fn find_script(args: &[String]) -> String {
+fn find_script_for(root: &str, args: &[String]) -> String {
     if args.is_empty() {
-        return format!("find {}", shell_quote(WORKSPACE));
+        return format!("find {}", shell_quote(root));
     }
     if args[0].starts_with('-') {
-        return format!("find {} {}", shell_quote(WORKSPACE), shell_join_local(args));
+        return format!("find {} {}", shell_quote(root), shell_join_local(args));
     }
-    let path = guest_path(&args[0]);
+    let path = workspace_path(&args[0], root);
     if args.len() == 1 {
         return format!("find {}", shell_quote(&path));
     }

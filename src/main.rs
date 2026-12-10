@@ -1,5 +1,7 @@
 mod config;
 
+mod jail;
+
 mod methods;
 
 mod ui;
@@ -101,6 +103,23 @@ struct Cli {
     #[arg(long)]
     memory: Option<u32>,
 
+    /// Sandbox backend: `vm` (microsandbox microVM) or `jail` (Linux bwrap).
+    /// Also read from `$WRAP_BACKEND` when unset here.
+    #[arg(long, value_enum)]
+    backend: Option<config::Backend>,
+
+    /// Extra host path to bind-mount read-only (jail backend, repeatable).
+    #[arg(long = "ro-bind", value_name = "PATH")]
+    ro_binds: Vec<String>,
+
+    /// Extra host path to bind-mount read-write (jail backend, repeatable).
+    #[arg(long = "rw-bind", value_name = "PATH")]
+    rw_binds: Vec<String>,
+
+    /// Print the planned sandbox command and exit without running it (jail backend).
+    #[arg(long)]
+    dry_run: bool,
+
     /// Explicit config overlay. Beats the user config and the workspace
     /// `WRAPFILE`. Also read from `$WRAP_CONFIG` when unset here.
     #[arg(long)]
@@ -152,6 +171,9 @@ enum Subcommand {
         #[arg(short, long)]
         follow: bool,
     },
+    /// Inspect host readiness, detected git worktree mounts, and planned jail
+    /// or VM sandbox configuration for the target workspace.
+    Doctor,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -192,11 +214,12 @@ async fn run() -> Result<u8> {
         return Ok(0);
     }
 
+    let explicit = cli
+        .config
+        .clone()
+        .or_else(|| std::env::var("WRAP_CONFIG").ok().map(PathBuf::from));
+
     if matches!(cli.subcommand, Some(Subcommand::Config)) {
-        let explicit = cli
-            .config
-            .clone()
-            .or_else(|| std::env::var("WRAP_CONFIG").ok().map(PathBuf::from));
         let loaded = config::load_full(&cwd, explicit.as_deref())?;
         print!("{}", config::to_yaml(&loaded.config)?);
         return Ok(0);
@@ -228,12 +251,38 @@ async fn run() -> Result<u8> {
         return Ok(0);
     }
 
+    if matches!(cli.subcommand, Some(Subcommand::Doctor)) {
+        let loaded = config::load_full(&cwd, explicit.as_deref())?;
+        let backend = resolve_backend(cli.backend, loaded.config.sandbox.backend)?;
+        let jail_opts = jail::JailOptions {
+            ro_binds: cli.ro_binds.clone(),
+            rw_binds: cli.rw_binds.clone(),
+            memory_max_mib: cli.memory,
+            dry_run: cli.dry_run,
+        };
+        return jail::run_doctor(&loaded.config, backend, &cwd, &jail_opts);
+    }
+
     if let Some(Subcommand::Log { tail, follow }) = &cli.subcommand {
-        let explicit = cli
-            .config
-            .clone()
-            .or_else(|| std::env::var("WRAP_CONFIG").ok().map(PathBuf::from));
         return run_log(&cwd, explicit.as_deref(), *tail, *follow).await;
+    }
+
+    let loaded = config::load_full(&cwd, explicit.as_deref())?;
+    let mut cfg = loaded.config;
+    let backend = resolve_backend(cli.backend, cfg.sandbox.backend)?;
+
+    if backend == config::Backend::Jail {
+        let jail_opts = jail::JailOptions {
+            ro_binds: cli.ro_binds.clone(),
+            rw_binds: cli.rw_binds.clone(),
+            memory_max_mib: cli.memory,
+            dry_run: cli.dry_run,
+        };
+        if let Some(method) = fast_method(cli.rebuild, cli.reset, &cli.command) {
+            return jail::run_method(&cfg, &cwd, method, &jail_opts);
+        }
+        reject_bare_unknown_command(&cli, &cfg)?;
+        return jail::run_session(&cfg, &cwd, &cli.command, &jail_opts);
     }
 
     if let Some(method) = fast_method(cli.rebuild, cli.reset, &cli.command) {
@@ -241,12 +290,6 @@ async fn run() -> Result<u8> {
         return methods::run_method(&sandbox, method).await;
     }
 
-    let explicit = cli
-        .config
-        .clone()
-        .or_else(|| std::env::var("WRAP_CONFIG").ok().map(PathBuf::from));
-    let loaded = config::load_full(&cwd, explicit.as_deref())?;
-    let mut cfg = loaded.config;
     // One-entry override: flip the in-memory flag so the session digest,
     // policy, and exposure report all follow, without writing any file.
     if cli.network_allow_everything {
@@ -310,6 +353,26 @@ async fn connect_existing(cwd: &Path) -> Result<Sandbox> {
     // must outlive them or the next method finds a ghost "running" row whose
     // process died with us.
     resume_session(existing, Resume::Detached).await
+}
+
+fn resolve_backend(
+    cli_backend: Option<config::Backend>,
+    cfg_backend: config::Backend,
+) -> Result<config::Backend> {
+    if let Some(backend) = cli_backend {
+        return Ok(backend);
+    }
+    if let Ok(raw) = std::env::var("WRAP_BACKEND") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return match trimmed.to_ascii_lowercase().as_str() {
+                "vm" => Ok(config::Backend::Vm),
+                "jail" => Ok(config::Backend::Jail),
+                other => bail!("invalid WRAP_BACKEND={other:?}: expected `vm` or `jail`"),
+            };
+        }
+    }
+    Ok(cfg_backend)
 }
 
 fn fast_method(rebuild: bool, reset: bool, command: &[String]) -> Option<methods::Method> {
@@ -2388,6 +2451,30 @@ mod tests {
         assert!(fast_method(false, false, &command).is_some());
         assert!(fast_method(true, false, &command).is_none());
         assert!(fast_method(false, true, &command).is_none());
+    }
+
+    #[test]
+    fn backend_and_doctor_cli_flags_parse() {
+        let cli = Cli::try_parse_from(["wrap", "--backend", "jail", "--", "ls"]).unwrap();
+        assert_eq!(cli.backend, Some(config::Backend::Jail));
+        assert_eq!(cli.command, ["ls"]);
+
+        let cli = Cli::try_parse_from([
+            "wrap",
+            "--backend",
+            "jail",
+            "--ro-bind",
+            "/opt/data",
+            "--rw-bind",
+            "/tmp/out",
+            "--dry-run",
+            "doctor",
+        ])
+        .unwrap();
+        assert!(matches!(cli.subcommand, Some(Subcommand::Doctor)));
+        assert_eq!(cli.ro_binds, ["/opt/data"]);
+        assert_eq!(cli.rw_binds, ["/tmp/out"]);
+        assert!(cli.dry_run);
     }
 
     #[test]

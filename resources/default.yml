@@ -13,9 +13,13 @@
 # so blocking a default-allowed host stays expressible. An explicit empty
 # keyed list clears that default list; every other list replaces its default.
 
-# sandbox: the VM image and its sizing. Replaces the old flat `image:` key
-# and the old `build:` (cpus/memory/memory_max) block.
+# sandbox: backend selection (`vm` or `jail`), plus VM image and sizing.
+# Replaces the old flat `image:` key and the old `build:` (cpus/memory/memory_max) block.
 sandbox:
+  # Execution backend: `vm` (microsandbox KVM microVM, default) or `jail`
+  # (Linux bubblewrap mount+PID namespace: workspace-only RW, host toolchains
+  # RO, elastic shared host RAM). Override per call with `--backend` or `WRAP_BACKEND`.
+  # backend: jail
   # Base image. `ghcr.io/tobi/wrap:desktop` adds XFCE on :1, Chrome with CDP
   # and agent-browser attached to it (see Containerfile.desktop).
   image: ghcr.io/tobi/wrap:latest
