@@ -35,15 +35,30 @@ cargo install --git https://github.com/tobi/wrap wrap
 
 In addition to microsandbox KVM microVMs (`--backend vm`, the upstream default), this fork adds a zero-latency Linux bubblewrap (`bwrap`) backend (`--backend jail` / `WRAP_BACKEND=jail` / `sandbox.backend: jail` in `WRAPFILE`):
 
-- **Invisible barrier**: the workspace is mounted read-write at its real host path (so git, Cargo, Node, Python, and stack traces work seamlessly). Host `$HOME` is masked behind a clean tmpfs; only host toolchains/dotfiles (RO), shared build caches (RW), SSH agent socket + `known_hosts` (RO, never private keys), fleet IPC sockets, and this workspace's own Pi/Claude session directory (RW) are exposed.
+- **Invisible barrier**: the workspace is mounted read-write at its real host path (so git, Cargo, Node, Python, and stack traces work seamlessly). Host `$HOME`, `/run`, and `/mnt` are each masked behind clean tmpfs mounts; only host toolchains/dotfiles (RO), shared build caches (RW), DNS + `tools` broker socket, this workspace's own Pi/Claude session directory (RW), and a GitHub-only SSH push proxy are exposed by default.
+- **Hardened defaults**: host SSH (`~/.ssh/agent.sock`, `~/.ssh/config`) and Docker (`/run/docker.sock`) are **off** by default so jailed processes cannot SSH into host/fleet machines or escape via Docker. `git push`/`git fetch` to `git@github.com` works out of the box through an embedded host-side SSH agent proxy that only signs RFC 4252 `user=git` publickey auth requests and mounts a minimal `github.com`-only `~/.ssh/config`.
 - **Automatic git worktree support**: when `<workspace>/.git` is a linked worktree pointer, its common `.git` directory is automatically bound RW so `git status`, `commit`, and `push` work without exposing sibling worktrees or other repos.
 - **Elastic RAM by default**: no artificial cgroup RAM ceiling unless explicitly opted in via `jail.cgroup: true` / `jail.memory_high` / `jail.memory_max` or `--memory`.
 - **Fast methods without VM boot**: `ls`, `read`, `write`, `grep`, `find`, and `bash` execute directly inside the `bwrap` namespace.
-- **Diagnostics**: run `wrap --backend jail -c "$PWD" doctor` or pass `--dry-run` to inspect planned mounts and the exact `bwrap` command.
+- **Self-service levers** (CLI flag > `WRAP_JAIL_*` env var > `WRAPFILE` `jail.*`):
+
+| Lever | Default | CLI flag | Env var | `WRAPFILE` key |
+|---|---|---|---|---|
+| GitHub `git@github.com` push proxy | ON | `--no-github-push` | `WRAP_JAIL_GITHUB_PUSH=0\|1` | `jail.github_push` |
+| Host SSH agent & `~/.ssh/config` | off | `--ssh-agent` | `WRAP_JAIL_SSH_AGENT=1` | `jail.ssh_agent` |
+| Host Docker socket (`/run/docker.sock`) | off | `--docker` | `WRAP_JAIL_DOCKER=1` | `jail.docker` |
+| Herdr pane IPC socket | ON | `--no-herdr-socket` | `WRAP_JAIL_HERDR_SOCKET=0\|1` | `jail.herdr_socket` |
+| Unshare network namespace | off | `--unshare-net` | `WRAP_JAIL_UNSHARE_NET=1` | `jail.unshare_net` |
+| Extra read-only binds | none | `--ro-bind PATH` | `WRAP_JAIL_RO_BINDS=p1:p2` | `jail.ro_binds` |
+| Extra read-write binds | none | `--rw-bind PATH` | `WRAP_JAIL_RW_BINDS=p1:p2` | `jail.rw_binds` |
+
+- **Diagnostics**: run `wrap --backend jail -c "$PWD" doctor` or pass `--dry-run` to inspect active levers, planned mounts, and the exact `bwrap` command.
 
 ```bash
 wrap --backend jail -c ~/projects/my-app doctor
 wrap --backend jail -c ~/projects/my-app -- git status
+wrap --backend jail -c ~/projects/my-app --docker -- docker ps
+WRAP_JAIL_SSH_AGENT=1 wrap --backend jail -c ~/projects/my-app -- ssh host true
 wrap --backend jail -c ~/projects/my-app bash 'cargo test'
 wrap --backend jail -c ~/projects/my-app -- pi
 ```

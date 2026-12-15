@@ -55,6 +55,10 @@ fn jail_fast_methods_and_dry_run_work_end_to_end() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("backend: jail"), "{stdout}");
     assert!(stdout.contains("elastic shared RAM"), "{stdout}");
+    assert!(stdout.contains("jail levers"), "{stdout}");
+    assert!(stdout.contains("WRAP_JAIL_SSH_AGENT=1"), "{stdout}");
+    assert!(stdout.contains("WRAP_JAIL_DOCKER=1"), "{stdout}");
+    assert!(stdout.contains("WRAP_JAIL_GITHUB_PUSH=0"), "{stdout}");
 
     // --dry-run prints bwrap command without running it.
     let out = Command::new(wrap_bin())
@@ -106,7 +110,8 @@ fn jail_fast_methods_and_dry_run_work_end_to_end() {
     assert!(out.status.success());
     assert!(String::from_utf8_lossy(&out.stdout).contains("written-in-jail"));
 
-    // bash method sees isolated PID namespace and cannot access ~/Dropbox.
+    // bash method sees isolated PID namespace and cannot access ~/Dropbox,
+    // /run/docker.sock, /var/run/docker.sock, /run/libvirt, /run/dbus, or /mnt/raid.
     let out = Command::new(wrap_bin())
         .env("HOME", &fake_home)
         .args(["--backend", "jail", "-c"])
@@ -114,7 +119,13 @@ fn jail_fast_methods_and_dry_run_work_end_to_end() {
         .args([
             "bash",
             &format!(
-                "test \"$WRAP_SANDBOX\" = jail && test ! -e {}",
+                "test \"$WRAP_SANDBOX\" = jail \
+                 && test ! -e {} \
+                 && test ! -e /run/docker.sock \
+                 && test ! -e /var/run/docker.sock \
+                 && test ! -e /run/libvirt \
+                 && test ! -e /run/dbus/system_bus_socket \
+                 && test ! -e /mnt/raid/Data/Documents",
                 secret.display()
             ),
         ])
@@ -124,6 +135,43 @@ fn jail_fast_methods_and_dry_run_work_end_to_end() {
         out.status.success(),
         "bash check failed: {}",
         String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Opt-in levers via CLI flags and WRAP_JAIL_* env vars flip doctor and dry-run plans.
+    let out = Command::new(wrap_bin())
+        .env("HOME", &fake_home)
+        .env("WRAP_JAIL_DOCKER", "1")
+        .env("WRAP_JAIL_SSH_AGENT", "1")
+        .env("WRAP_JAIL_UNSHARE_NET", "1")
+        .args(["--backend", "jail", "--dry-run", "-c"])
+        .arg(&ws)
+        .args(["--", "echo", "hi"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let dry_levers = String::from_utf8_lossy(&out.stdout);
+    assert!(dry_levers.contains("--unshare-net"), "{dry_levers}");
+
+    let out = Command::new(wrap_bin())
+        .env("HOME", &fake_home)
+        .args(["--backend", "jail", "--docker", "--ssh-agent", "-c"])
+        .arg(&ws)
+        .arg("doctor")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let doc_levers = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        doc_levers.contains("ssh_agent    : ON"),
+        "expected ssh_agent ON in:\n{doc_levers}"
+    );
+    assert!(
+        doc_levers.contains("docker       : ON"),
+        "expected docker ON in:\n{doc_levers}"
+    );
+    assert!(
+        doc_levers.contains("ro  /run/docker.sock"),
+        "expected /run/docker.sock mount when --docker is set:\n{doc_levers}"
     );
 
     // Refuses jailing $HOME itself.

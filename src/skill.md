@@ -12,11 +12,20 @@ description: Operate an existing wrap Arch microVM from the CLI. Use when you ne
 `wrap` supports two backends (`--backend <vm|jail>`, `$WRAP_BACKEND`, or `sandbox.backend` in `WRAPFILE` / `~/.config/wrap/config.yml`):
 
 - `vm` (default): cached microsandbox KVM microVM with default-deny network egress and TLS secret injection.
-- `jail`: Linux `bwrap` mount+PID namespace ("invisible barrier"). Zero VM boot latency, elastic shared host RAM, host toolchains RO, workspace RW at its real host path, automatic linked git-worktree `.git` detection, and host `$HOME` masked behind tmpfs so `rm -rf ~`, sibling repos, private keys, and other agents' sessions cannot be touched.
+- `jail`: Linux `bwrap` mount+PID namespace ("invisible barrier"). Zero VM boot latency, elastic shared host RAM, host toolchains RO, workspace RW at its real host path, automatic linked git-worktree `.git` detection, and host `$HOME`, `/run`, and `/mnt` masked behind tmpfs so `rm -rf ~`, sibling repos, private keys, Docker, host SSH, and other agents' sessions cannot be touched. GitHub `git@github.com` push/fetch works by default through a built-in `user=git` SSH agent proxy.
+
+Self-service jail levers (CLI > `WRAP_JAIL_*` env > `WRAPFILE` `jail.*`):
+- `--ssh-agent` / `WRAP_JAIL_SSH_AGENT=1`: expose host SSH agent + `~/.ssh/config` (default: off)
+- `--no-github-push` / `WRAP_JAIL_GITHUB_PUSH=0`: disable GitHub-only SSH push proxy (default: on)
+- `--docker` / `WRAP_JAIL_DOCKER=1`: expose host `/run/docker.sock` (default: off)
+- `--no-herdr-socket` / `WRAP_JAIL_HERDR_SOCKET=0`: hide herdr pane IPC socket (default: on)
+- `--unshare-net` / `WRAP_JAIL_UNSHARE_NET=1`: disable network access (default: off)
+- `--ro-bind PATH` / `WRAP_JAIL_RO_BINDS=p1:p2`, `--rw-bind PATH` / `WRAP_JAIL_RW_BINDS=p1:p2`
 
 ```bash
 wrap --backend jail -c "$DIR" doctor
 wrap --backend jail -c "$DIR" -- git status
+wrap --backend jail -c "$DIR" --docker -- docker ps
 wrap --backend jail -c "$DIR" bash 'cargo test'
 wrap --backend jail -c "$DIR" -- pi
 ```

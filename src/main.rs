@@ -2,6 +2,8 @@ mod config;
 
 mod jail;
 
+mod jail_ssh;
+
 mod methods;
 
 mod ui;
@@ -115,6 +117,26 @@ struct Cli {
     /// Extra host path to bind-mount read-write (jail backend, repeatable).
     #[arg(long = "rw-bind", value_name = "PATH")]
     rw_binds: Vec<String>,
+
+    /// Expose host SSH agent & ~/.ssh/config inside jail (default: off; also WRAP_JAIL_SSH_AGENT=1).
+    #[arg(long)]
+    ssh_agent: bool,
+
+    /// Disable the default GitHub-only git push SSH proxy inside jail (also WRAP_JAIL_GITHUB_PUSH=0).
+    #[arg(long)]
+    no_github_push: bool,
+
+    /// Expose /run/docker.sock inside jail (default: off; also WRAP_JAIL_DOCKER=1).
+    #[arg(long)]
+    docker: bool,
+
+    /// Hide herdr.sock inside jail (also WRAP_JAIL_HERDR_SOCKET=0).
+    #[arg(long)]
+    no_herdr_socket: bool,
+
+    /// Unshare network namespace for an offline jail (also WRAP_JAIL_UNSHARE_NET=1).
+    #[arg(long)]
+    unshare_net: bool,
 
     /// Print the planned sandbox command and exit without running it (jail backend).
     #[arg(long)]
@@ -254,12 +276,7 @@ async fn run() -> Result<u8> {
     if matches!(cli.subcommand, Some(Subcommand::Doctor)) {
         let loaded = config::load_full(&cwd, explicit.as_deref())?;
         let backend = resolve_backend(cli.backend, loaded.config.sandbox.backend)?;
-        let jail_opts = jail::JailOptions {
-            ro_binds: cli.ro_binds.clone(),
-            rw_binds: cli.rw_binds.clone(),
-            memory_max_mib: cli.memory,
-            dry_run: cli.dry_run,
-        };
+        let jail_opts = jail_options(&cli);
         return jail::run_doctor(&loaded.config, backend, &cwd, &jail_opts);
     }
 
@@ -272,12 +289,7 @@ async fn run() -> Result<u8> {
     let backend = resolve_backend(cli.backend, cfg.sandbox.backend)?;
 
     if backend == config::Backend::Jail {
-        let jail_opts = jail::JailOptions {
-            ro_binds: cli.ro_binds.clone(),
-            rw_binds: cli.rw_binds.clone(),
-            memory_max_mib: cli.memory,
-            dry_run: cli.dry_run,
-        };
+        let jail_opts = jail_options(&cli);
         if let Some(method) = fast_method(cli.rebuild, cli.reset, &cli.command) {
             return jail::run_method(&cfg, &cwd, method, &jail_opts);
         }
@@ -353,6 +365,20 @@ async fn connect_existing(cwd: &Path) -> Result<Sandbox> {
     // must outlive them or the next method finds a ghost "running" row whose
     // process died with us.
     resume_session(existing, Resume::Detached).await
+}
+
+fn jail_options(cli: &Cli) -> jail::JailOptions {
+    jail::JailOptions {
+        ro_binds: cli.ro_binds.clone(),
+        rw_binds: cli.rw_binds.clone(),
+        memory_max_mib: cli.memory,
+        dry_run: cli.dry_run,
+        ssh_agent: cli.ssh_agent,
+        no_github_push: cli.no_github_push,
+        docker: cli.docker,
+        no_herdr_socket: cli.no_herdr_socket,
+        unshare_net: cli.unshare_net,
+    }
 }
 
 fn resolve_backend(

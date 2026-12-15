@@ -35,7 +35,11 @@ const LOCAL_TEMPLATE: &str = r#"# See https://github.com/tobi/wrap for schema an
 # jail:
 #   ro_binds: []
 #   rw_binds: []
-#   unshare_net: false
+#   ssh_agent: false      # full host SSH agent + ~/.ssh/config (default: off)
+#   github_push: true     # GitHub-only git push proxy (user=git only; default: on)
+#   docker: false         # expose /run/docker.sock (default: off)
+#   herdr_socket: true    # expose herdr.sock for tools herdr send (default: on)
+#   unshare_net: false    # fully offline jail (default: off)
 #   cgroup: false
 #   host_agents: true
 
@@ -263,6 +267,23 @@ pub struct JailConfig {
     /// read-only with workspace-scoped session dirs writable. Default: true.
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub host_agents: bool,
+    /// Expose full host SSH agent (`~/.ssh/agent.sock`) and `~/.ssh/config`.
+    /// Default: false (blocks SSH to fleet hosts; use `github_push` for git push).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ssh_agent: bool,
+    /// Expose a GitHub-only filtered SSH agent (`user == "git"` userauth only)
+    /// and a minimal `github.com`-only SSH config so `git push` / `git fetch`
+    /// work without granting SSH access to fleet hosts. Default: true.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub github_push: bool,
+    /// Expose `/run/docker.sock` inside the jail. Default: false (docker
+    /// grants host root equivalence, so only enable when explicitly needed).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub docker: bool,
+    /// Expose `herdr.sock` inside the jail so sub-agents can call
+    /// `tools herdr send`. Default: true.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub herdr_socket: bool,
 }
 
 impl Default for JailConfig {
@@ -275,6 +296,10 @@ impl Default for JailConfig {
             memory_high: None,
             memory_max: None,
             host_agents: true,
+            ssh_agent: false,
+            github_push: true,
+            docker: false,
+            herdr_socket: true,
         }
     }
 }
@@ -1790,6 +1815,19 @@ mod tests {
         assert!(cfg.jail.cgroup);
         assert_eq!(cfg.jail.memory_high.as_deref(), Some("16G"));
         assert!(cfg.jail.host_agents);
+        assert!(!cfg.jail.ssh_agent);
+        assert!(cfg.jail.github_push);
+        assert!(!cfg.jail.docker);
+        assert!(cfg.jail.herdr_socket);
+
+        let custom = merge_configs(&[
+            "jail:\n  ssh_agent: true\n  github_push: false\n  docker: true\n  herdr_socket: false\n",
+        ])
+        .unwrap();
+        assert!(custom.jail.ssh_agent);
+        assert!(!custom.jail.github_push);
+        assert!(custom.jail.docker);
+        assert!(!custom.jail.herdr_socket);
     }
 
     fn test_dir(name: &str) -> PathBuf {
