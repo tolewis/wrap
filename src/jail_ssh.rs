@@ -94,9 +94,6 @@ impl GithubPushProxy {
         let listener = UnixListener::bind(&socket_path)
             .with_context(|| format!("bind github ssh proxy {}", socket_path.display()))?;
         fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))?;
-        listener
-            .set_nonblocking(true)
-            .context("set github ssh proxy nonblocking")?;
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
@@ -105,9 +102,13 @@ impl GithubPushProxy {
         let handle = thread::Builder::new()
             .name("wrap-gh-ssh-proxy".into())
             .spawn(move || {
-                while !stop_flag.load(Ordering::Relaxed) {
+                // Blocking accept(): zero idle wakeups or CPU while waiting for git.
+                while !stop_flag.load(Ordering::Acquire) {
                     match listener.accept() {
                         Ok((stream, _)) => {
+                            if stop_flag.load(Ordering::Acquire) {
+                                break;
+                            }
                             let upstream = upstream.clone();
                             let _ = thread::Builder::new()
                                 .name("wrap-gh-ssh-conn".into())
@@ -115,9 +116,7 @@ impl GithubPushProxy {
                                     let _ = handle_client(stream, &upstream);
                                 });
                         }
-                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(20));
-                        }
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                         Err(_) => break,
                     }
                 }
@@ -136,7 +135,9 @@ impl GithubPushProxy {
 
 impl Drop for GithubPushProxy {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
+        // Unblock the listener's accept() immediately with a self-connect.
+        let _ = UnixStream::connect(&self.socket_path);
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
@@ -424,5 +425,22 @@ mod tests {
         put_ssh_string(&mut ssig, b"SSHSIG\0\0\0\x03git");
         ssig.extend_from_slice(&0u32.to_be_bytes());
         assert!(!is_allowed_agent_request(&ssig));
+    }
+
+    #[test]
+    fn blocking_proxy_starts_rejects_disallowed_ops_and_drops_cleanly() {
+        let dir = std::env::temp_dir().join(format!("wrap-ghssh-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let proxy = GithubPushProxy::start(&dir.join("missing-upstream.sock"), &dir).unwrap();
+        let mut stream = UnixStream::connect(&proxy.socket_path).unwrap();
+        write_agent_message(&mut stream, &[19]).unwrap(); // REMOVE_ALL_IDENTITIES
+        let reply = read_agent_message(&mut stream).unwrap().unwrap();
+        assert_eq!(reply, vec![SSH_AGENT_FAILURE]);
+        drop(stream);
+        let staging = proxy.staging_dir.clone();
+        drop(proxy);
+        assert!(!staging.exists(), "staging dir should be removed on drop");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

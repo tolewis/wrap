@@ -205,9 +205,8 @@ struct VmResources {
     memory_max: u32,
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
-    match run().await {
+fn main() -> ExitCode {
+    match run() {
         Ok(code) => ExitCode::from(code),
         Err(err) => {
             Ui::stderr().fatal(&format!("{err:#}"));
@@ -216,7 +215,15 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run() -> Result<u8> {
+/// Start a Tokio runtime only for commands that actually use async VM/DB APIs.
+/// Keeps the synchronous `jail` backend free of Tokio's per-core worker thread pool.
+fn run_async<F: Future<Output = Result<u8>>>(fut: F) -> Result<u8> {
+    tokio::runtime::Runtime::new()
+        .context("create tokio runtime")?
+        .block_on(fut)
+}
+
+fn run() -> Result<u8> {
     let cli = Cli::parse();
     if cli.skill {
         print!("{}", include_str!("skill.md"));
@@ -281,11 +288,11 @@ async fn run() -> Result<u8> {
     }
 
     if let Some(Subcommand::Log { tail, follow }) = &cli.subcommand {
-        return run_log(&cwd, explicit.as_deref(), *tail, *follow).await;
+        return run_async(run_log(&cwd, explicit.as_deref(), *tail, *follow));
     }
 
     let loaded = config::load_full(&cwd, explicit.as_deref())?;
-    let mut cfg = loaded.config;
+    let cfg = loaded.config;
     let backend = resolve_backend(cli.backend, cfg.sandbox.backend)?;
 
     if backend == config::Backend::Jail {
@@ -297,6 +304,15 @@ async fn run() -> Result<u8> {
         return jail::run_session(&cfg, &cwd, &cli.command, &jail_opts);
     }
 
+    run_async(run_vm(cli, cwd, cfg, loaded.sources))
+}
+
+async fn run_vm(
+    cli: Cli,
+    cwd: PathBuf,
+    mut cfg: config::Config,
+    sources: Vec<config::ConfigSource>,
+) -> Result<u8> {
     if let Some(method) = fast_method(cli.rebuild, cli.reset, &cli.command) {
         let sandbox = connect_existing(&cwd).await?;
         return methods::run_method(&sandbox, method).await;
@@ -339,12 +355,7 @@ async fn run() -> Result<u8> {
         resources.memory,
         resources.memory_max,
     );
-    ui.exposures(&exposure_report(
-        &cfg,
-        &secrets,
-        &host_copies,
-        &loaded.sources,
-    ));
+    ui.exposures(&exposure_report(&cfg, &secrets, &host_copies, &sources));
     let code = enter_session(&ui, &cfg, &sandbox, &secrets, &cli.command).await?;
     if let Err(err) = sandbox.request_stop().await {
         ui.stop_failed(&err);
