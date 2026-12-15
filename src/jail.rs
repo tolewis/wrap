@@ -669,6 +669,15 @@ pub fn run_doctor(
         .canonicalize()
         .unwrap_or_else(|_| workspace.to_path_buf());
 
+    if let Ok(active) = std::env::var("WRAP_SANDBOX")
+        && !active.is_empty()
+    {
+        println!("status: ALREADY INSIDE WRAP SANDBOX (WRAP_SANDBOX={active})");
+        println!(
+            "note: host sockets/paths (such as ~/.ssh/agent.sock or /dev/kvm) appear absent here because this process is already jailed; run `tools sandbox doctor` on the host to inspect host readiness, and toggle levers at launch time."
+        );
+    }
+
     println!("backend: {}", effective_backend.as_str());
     println!("workspace: {}", real_ws.display());
 
@@ -996,6 +1005,19 @@ fn mount_host_agents(
             &claude_dir,
             &[
                 "projects",
+                "session-env",
+                "shell-snapshots",
+                "paste-cache",
+                "telemetry",
+                "sessions",
+                "plans",
+                "state",
+                "tasks",
+                "scratch",
+                "jobs",
+                "downloads",
+                "uploads",
+                "feedback",
                 "debug",
                 "file-history",
                 "cache",
@@ -1003,6 +1025,8 @@ fn mount_host_agents(
                 "todos",
                 "backups",
                 "history.jsonl",
+                "stats-cache.json",
+                "mcp-needs-auth-cache.json",
                 ".advisor-policy.lock",
                 ".last-cleanup",
                 ".last-update-result.json",

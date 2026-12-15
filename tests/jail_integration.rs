@@ -174,6 +174,41 @@ fn jail_fast_methods_and_dry_run_work_end_to_end() {
         "expected /run/docker.sock mount when --docker is set:\n{doc_levers}"
     );
 
+    // Doctor detects when it is invoked from inside an active wrap sandbox.
+    let out = Command::new(wrap_bin())
+        .env("HOME", &fake_home)
+        .env("WRAP_SANDBOX", "jail")
+        .args(["--backend", "jail", "-c"])
+        .arg(&ws)
+        .arg("doctor")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let in_jail_doc = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        in_jail_doc.contains("ALREADY INSIDE WRAP SANDBOX (WRAP_SANDBOX=jail)"),
+        "expected in-jail banner in:\n{in_jail_doc}"
+    );
+
+    // Claude Code ephemeral runtime dirs (e.g. ~/.claude/session-env) must stay writable in tmpfs.
+    fs::create_dir_all(fake_home.join(".claude/session-env")).unwrap();
+    fs::create_dir_all(fake_home.join(".claude/projects")).unwrap();
+    let out = Command::new(wrap_bin())
+        .env("HOME", &fake_home)
+        .args(["--backend", "jail", "-c"])
+        .arg(&ws)
+        .args([
+            "bash",
+            "mkdir -p \"$HOME/.claude/session-env/test-id\" \"$HOME/.claude/shell-snapshots\"",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "expected writable ~/.claude/session-env inside jail: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
     // Refuses jailing $HOME itself.
     let out = Command::new(wrap_bin())
         .env("HOME", &fake_home)
