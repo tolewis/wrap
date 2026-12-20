@@ -209,6 +209,28 @@ fn jail_fast_methods_and_dry_run_work_end_to_end() {
         String::from_utf8_lossy(&out.stderr)
     );
 
+    // Non-interactive git/ssh env vars are active inside both default and --no-github-push jails.
+    for extra in [&[][..], &["--no-github-push"][..]] {
+        let mut cmd = Command::new(wrap_bin());
+        cmd.env("HOME", &fake_home)
+            .args(["--backend", "jail"])
+            .args(extra)
+            .arg("-c")
+            .arg(&ws)
+            .args([
+                "bash",
+                "test \"$GIT_TERMINAL_PROMPT\" = 0 \
+                 && test \"$GIT_SSH_COMMAND\" = 'ssh -o BatchMode=yes' \
+                 && test \"$SSH_ASKPASS_REQUIRE\" = never",
+            ]);
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "non-interactive git/ssh env check failed ({extra:?}): {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
     // Refuses jailing $HOME itself.
     let out = Command::new(wrap_bin())
         .env("HOME", &fake_home)

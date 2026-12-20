@@ -55,6 +55,9 @@ Host github.com
   IdentitiesOnly no
   AddressFamily inet
   ServerAliveInterval 30
+
+Host *
+  BatchMode yes
 ";
 
 /// Live host-side filtered SSH agent socket + generated GitHub-only ssh config.

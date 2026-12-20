@@ -390,6 +390,12 @@ impl JailPlan {
         push_setenv(&mut args, "WRAP_SANDBOX", "jail");
         push_setenv(&mut args, "WRAP_WORKSPACE", &workspace.to_string_lossy());
         push_setenv(&mut args, "OUTER_HOSTNAME", &outer_hostname());
+        // Prevent child git/ssh processes from opening /dev/tty to prompt for
+        // credentials or host-key confirmation (which races with interactive
+        // TUI sessions like pi/claude on the same PTY).
+        push_setenv(&mut args, "GIT_TERMINAL_PROMPT", "0");
+        push_setenv(&mut args, "GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
+        push_setenv(&mut args, "SSH_ASKPASS_REQUIRE", "never");
         if let Some(ref scratch) = scratch_dir {
             push_setenv(&mut args, "WRAP_SCRATCH_DIR", &scratch.to_string_lossy());
         }
@@ -1319,6 +1325,131 @@ mod tests {
                 .contains(&other_session.canonicalize().unwrap())
         );
         assert!(plan.cgroup.is_none());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn has_bwrap_setenv(args: &[OsString], key: &str, value: &str) -> bool {
+        args.windows(3)
+            .any(|w| w[0] == "--setenv" && w[1] == key && w[2] == value)
+    }
+
+    fn has_bwrap_unsetenv(args: &[OsString], key: &str) -> bool {
+        args.windows(2).any(|w| w[0] == "--unsetenv" && w[1] == key)
+    }
+
+    #[test]
+    fn plan_enforces_non_interactive_git_and_ssh_in_both_github_push_and_no_github_push() {
+        if find_bwrap().is_err() {
+            return;
+        }
+        let root = temp_dir("git-ssh-noninteractive");
+        let fake_home = root.join("home");
+        let ws = fake_home.join("projects/demo");
+        let ssh_dir = fake_home.join(".ssh");
+        let proxy_dir = root.join("proxy");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&ssh_dir).unwrap();
+        fs::create_dir_all(&proxy_dir).unwrap();
+        fs::write(ssh_dir.join("known_hosts"), "github.com ssh-ed25519 AAAA\n").unwrap();
+        let proxy_cfg = proxy_dir.join("config");
+        let proxy_sock = proxy_dir.join("agent.sock");
+        fs::write(&proxy_cfg, crate::jail_ssh::GITHUB_ONLY_SSH_CONFIG).unwrap();
+        fs::write(&proxy_sock, "").unwrap();
+
+        let fake_home_real = fake_home.canonicalize().unwrap();
+        let cfg = config::Config::default();
+
+        // 1. Default github_push=true with proxy active:
+        //    non-interactive git/ssh env vars are set, known_hosts + proxy config/sock are mounted,
+        //    and SSH_AUTH_SOCK points at the proxy socket.
+        let proxy_paths = GithubProxyPaths {
+            socket_path: proxy_sock,
+            ssh_config_path: proxy_cfg,
+        };
+        let push_plan = JailPlan::build(
+            &cfg,
+            &ws,
+            &fake_home,
+            &JailOptions::default(),
+            true,
+            Some(&proxy_paths),
+        )
+        .unwrap();
+        assert!(has_bwrap_setenv(
+            &push_plan.bwrap_args,
+            "GIT_TERMINAL_PROMPT",
+            "0"
+        ));
+        assert!(has_bwrap_setenv(
+            &push_plan.bwrap_args,
+            "GIT_SSH_COMMAND",
+            "ssh -o BatchMode=yes"
+        ));
+        assert!(has_bwrap_setenv(
+            &push_plan.bwrap_args,
+            "SSH_ASKPASS_REQUIRE",
+            "never"
+        ));
+        assert!(has_bwrap_setenv(
+            &push_plan.bwrap_args,
+            "SSH_AUTH_SOCK",
+            &fake_home_real
+                .join(".ssh/github-agent.sock")
+                .to_string_lossy()
+        ));
+        assert!(
+            push_plan
+                .ro_binds
+                .contains(&fake_home_real.join(".ssh/known_hosts"))
+        );
+        assert!(
+            push_plan
+                .ro_binds
+                .contains(&fake_home_real.join(".ssh/config"))
+        );
+        assert!(
+            crate::jail_ssh::GITHUB_ONLY_SSH_CONFIG.contains("BatchMode yes"),
+            "GITHUB_ONLY_SSH_CONFIG must enforce BatchMode yes"
+        );
+
+        // 2. --no-github-push: non-interactive git/ssh env vars are still set,
+        //    SSH_AUTH_SOCK is unset, and no ~/.ssh files are mounted.
+        let no_push_opts = JailOptions {
+            no_github_push: true,
+            ..Default::default()
+        };
+        let no_push_plan =
+            JailPlan::build(&cfg, &ws, &fake_home, &no_push_opts, true, None).unwrap();
+        assert!(has_bwrap_setenv(
+            &no_push_plan.bwrap_args,
+            "GIT_TERMINAL_PROMPT",
+            "0"
+        ));
+        assert!(has_bwrap_setenv(
+            &no_push_plan.bwrap_args,
+            "GIT_SSH_COMMAND",
+            "ssh -o BatchMode=yes"
+        ));
+        assert!(has_bwrap_setenv(
+            &no_push_plan.bwrap_args,
+            "SSH_ASKPASS_REQUIRE",
+            "never"
+        ));
+        assert!(has_bwrap_unsetenv(
+            &no_push_plan.bwrap_args,
+            "SSH_AUTH_SOCK"
+        ));
+        assert!(
+            !no_push_plan
+                .ro_binds
+                .contains(&fake_home_real.join(".ssh/known_hosts"))
+        );
+        assert!(
+            !no_push_plan
+                .ro_binds
+                .contains(&fake_home_real.join(".ssh/config"))
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
