@@ -966,6 +966,14 @@ fn mount_host_agents(
                 "trust.json",
             ],
         );
+        // pi keeps its live model list here and rewrites it. Without the file, new models are
+        // unknown in the jail. Each workspace gets its own writable copy, fresh at each start.
+        let models = pi_agent.join("models-store.json");
+        let copies = home.join(".cache/wrap/models-store");
+        let copy = copies.join(format!("{}.json", pi_session_dir_name(workspace)));
+        if fs::create_dir_all(&copies).is_ok() && fs::copy(&models, &copy).is_ok() {
+            args.extend(["--bind".into(), copy.into(), models.into()]);
+        }
         let pi_sessions = pi_agent.join("sessions");
         if pi_sessions.is_dir() {
             push_tmpfs(args, tmpfs_paths, &pi_sessions);
