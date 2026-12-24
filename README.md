@@ -31,6 +31,8 @@ From a Rust checkout:
 cargo install --git https://github.com/tobi/wrap wrap
 ```
 
+Rust builds follow `docs/RUST-BUILD-STANDARD.md` in `git@github.com:tolewis/template.git`.
+
 ## Linux `jail` backend (tolewis/wrap)
 
 In addition to microsandbox KVM microVMs (`--backend vm`, the upstream default), this fork adds a zero-latency Linux bubblewrap (`bwrap`) backend (`--backend jail` / `WRAP_BACKEND=jail` / `sandbox.backend: jail` in `WRAPFILE`):
